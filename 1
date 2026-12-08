@@ -1,0 +1,565 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""
+手机预览raw循环采集脚本 (曝光时间扫描 / 每档重启相机)
+
+真机排查结论 (设备实测):
+  1. 预览dump一旦随相机启动开始, 中途置 rawback.dump.preview=0 或 rawback.dump=0
+     都停不下来, 会一直dump到帧数上限;
+  2. 每个相机会话dump的帧数由 vendor.camera.dump.video.custom.framenum 控制
+     (设N就dump N张; 默认0时为500张上限), 达到上限后 preview 切换/改 framenum
+     都无法续采, 只有重启相机App才能重置;
+  3. raw实际落在 <PHONE_RAW_DIR>/raw/back/.../<时间戳>/ 多层子目录下,
+     因此清理只能删 *.raw 文件, 绝不能 rm -rf 整个目录(会误删raw/下的OTP标定文件,
+     并导致后续dump失效 —— 这正是旧版"只有第一档有raw"的原因)。
+
+因此本版改为: 每档 "关相机 -> 设曝光 -> 设framenum=目标张数 -> 开相机",
+  相机启动即按设定曝光dump固定张数, 抓够后关相机再拉取, 帧数稳定、曝光启动生效最可靠。
+
+其余修正:
+  1. expotime 单值(us)写入, 整条命令加引号;
+  2. param set 报错不再静默吞掉, verify 用 param get 原文全串比对;
+  3. previewCamId=0 (后主摄), 预览自动dump, 不按拍照键;
+  4. 每档开相机前清空手机raw文件, 拉取完成后再次清空, 防止存储刷爆。
+
+曝光扫描逻辑 (两档步长, 无固定循环次数):
+  - 每档拉取后对本地raw计算中心像素DN, 在对应 exp_XXXX 文件夹生成
+    DN_values_Records.txt, 并得到该档平均 Center G;
+  - 第一轮用 EXPOTIME_STEP1 递增, 平均 Center G > CENTER_G_ROUND1_END 时
+    切到 EXPOTIME_STEP2 进入第二轮 (从当前曝光值继续);
+  - 任意一轮平均 Center G > CENTER_G_STOP 时结束运行。
+
+流程:
+  相机初始化 (只做一次): 唤醒 -> 关相机写参数 -> 清raw -> dump打桩 -> 手动AE ->
+      光圈 -> 校验
+  循环每档: 关相机 -> 清raw -> 设曝光+校验 -> 设framenum -> 开相机 ->
+      dump够目标张数 -> 关相机 -> 拉取 -> 清空手机raw -> 计算DN -> 判定下一档
+"""
+
+import glob
+import os
+import subprocess
+import time
+
+import numpy as np
+
+# ========================== 配置区 ==========================
+SAVE_DIR = r'D:\y60035579\CTEtele'          # 本地raw保存根目录 (与A版分开)
+PHONE_RAW_DIR = "/data/vendor/camera/img"   # 手机端raw dump目录
+RAW_FIND_PATTERN = "*.raw"                  # find匹配的raw文件名模式
+
+# ---- hdc 连接 ----
+HDC_KEY = ""                                # 留空自动检测; 多台时手动填
+
+# ---- 曝光循环参数 ----
+EXPOTIME_START = 20                # expotime 初始值 (us, 单值写入)
+EXPOTIME_STEP1 = 20                # 第一轮步长 (us) 长焦：200
+EXPOTIME_STEP2 = 5000                 # 第二轮步长 (us) 长焦：4000
+TARGET_FRAMES = 20                 # 每档采集raw张数 (写入 custom.framenum, 相机会话dump到该张数自动停)
+
+# ---- DN 计算 / 循环结束判定 ----
+RAW_NAME = "C065MVPTP_M010"
+RAW_PATTERN = "GRBG"               # Bayer 排列
+RAW_BITS = 10                      # 位深, 决定减黑电平 darkval (10:64 12:256 14:1024 16:4096)
+RAW_BLC_OFFSET = True              # 是否减黑电平后再算 Center G
+CENTER_G_ROUND1_END = 40.0        # 第一轮结束阈值: 平均Center G > 该值 -> 切第二轮步长
+CENTER_G_STOP = 2000.0             # 退出阈值: 平均Center G > 该值 -> 结束运行
+DN_TXT_NAME = "DN_values_Records.txt"   # 每档本地文件夹下生成的DN报告文件名
+
+# ---- 相机参数 ----
+ISO_VALUE = 50                     # ISO (vendor.manual_ae.iso.value)
+APERTURE_FN = 200                   # 光圈 1.4 -> FN=14 (vendor.camera.va.fn)
+FRAME = 400                        # 远焦 (vendor.camera.firmware.debug AF_RPOPERTY_TEST)
+PREVIEW_CAM_ID = 3                 # 预览dump摄像头: 0=后主摄(自动dump,无需拍照键) 0：后主，1：前主（ALB外屏）, 2：广角, 3: tele
+
+# ---- 等待时间 (秒) ----
+WAIT_AFTER_SET = 2.0               # 设置AE参数后等待 (相机启动后读取生效)
+WAIT_AFTER_OPEN = 3.0              # 打开相机后等待预览流启动
+WAIT_AFTER_CLOSE = 1.0             # 关闭相机后等待最后几帧写盘完成再拉取
+WAIT_AFTER_PULL = 1.0              # 拉取完到下一档的间隔
+ROUND_TIMEOUT = 30.0               # 每档等待dump够目标张数的超时
+POLL_INTERVAL = 0.5                # 轮询手机端raw数量的间隔
+
+# ---- 其他开关 ----
+CLEAR_DEVICE_AFTER_PULL = True     # 拉取完成后清空手机raw文件(只删*.raw), 防止存储刷爆
+MAX_EMPTY_ROUNDS = 3               # 连续多少档一张raw都没抓到则中止
+
+# ---- 相机App ----
+CAMERA_BUNDLE = "com.huawei.hmos.camera"
+# CAMERA_ABILITY = "com.huawei.hmos.camera.MainAbility"
+CAMERA_ABILITY = "com.huawei.hmos.camera.MainAbility"
+# ============================================================
+
+
+def run(cmd, echo=True, timeout=60):
+    """执行 hdc 命令并返回 stdout; 无论echo与否, stderr报错始终打印(不吞错)"""
+    if echo:
+        print(f"[CMD] {cmd}")
+    try:
+        result = subprocess.run(cmd, shell=True, capture_output=True,
+                                text=True, timeout=timeout)
+    except subprocess.TimeoutExpired:
+        print(f"[FAIL] 命令超时: {cmd}")
+        return ""
+    out = (result.stdout or "").strip()
+    err = (result.stderr or "").strip()
+    if echo and out:
+        print(f"[OUT] {out}")
+    if err:  # 报错永远打印, 避免param set失败被静默吞掉
+        print(f"[ERR] {err}")
+    return out
+
+
+def detect_hdc_key():
+    """自动检测hdc连接key (解决 "need connect-key" 报错)"""
+    global HDC_KEY
+    out = subprocess.run("hdc list targets", shell=True,
+                         capture_output=True, text=True).stdout or ""
+    keys = []
+    for line in out.splitlines():
+        line = line.strip().strip("\r")
+        if not line or "Empty" in line:
+            continue
+        for st in ("connected", "offline", "connecting"):
+            line = line.replace(st, "").strip()
+        if line:
+            keys.append(line)
+    if HDC_KEY:
+        print(">> 使用指定hdc设备: {}".format(HDC_KEY))
+        return HDC_KEY
+    if len(keys) == 1:
+        HDC_KEY = keys[0]
+        print(">> 自动检测到hdc设备: {}".format(HDC_KEY))
+        return HDC_KEY
+    if len(keys) == 0:
+        print("[FAIL] 未检测到任何hdc设备, 请检查手机连接!")
+        raise SystemExit(1)
+    print("[FAIL] 检测到多台hdc设备, 请把目标设备key填到脚本顶部 HDC_KEY 后重跑:")
+    for k in keys:
+        print("    {}".format(k))
+    raise SystemExit(1)
+
+
+def H(args):
+    """拼接带连接key的hdc命令: hdc -t <key> xxx"""
+    if HDC_KEY:
+        return "hdc -t {} {}".format(HDC_KEY, args)
+    return "hdc {}".format(args)
+
+
+def shell(cmd, echo=False, timeout=60):
+    """hdc shell 快捷方式 (整条命令加引号, 保证参数不被空格/逗号拆散)"""
+    return run(H('shell "{}"'.format(cmd)), echo=echo, timeout=timeout)
+
+
+# ==================== 参数读写 (带校验, 不吞错) ====================
+def param_set(name, value):
+    """设置系统参数: hdc -t key shell "param set <name> <value>" (整条加引号)"""
+    return shell("param set {} {}".format(name, value), echo=True)
+
+
+def param_get(name):
+    """读取系统参数, 返回去掉空白后的原文"""
+    return shell("param get {}".format(name), echo=False).strip()
+
+
+def verify_param(name, expected):
+    """校验参数: param get 原文全串比对 (不用正则取第一个数字, 避免误判)"""
+    actual = param_get(name)
+    ok = (actual == str(expected))
+    print("[VERIFY] {} 期望={} 实际='{}' {}".format(
+        name, expected, actual, "OK" if ok else "FAIL"))
+    return ok
+
+
+# ==================== 1. 相机初始化 (只在最开始执行一次) ====================
+def wake_screen():
+    """唤醒屏幕 + 屏幕常亮"""
+    print(">> 唤醒屏幕并设置常亮")
+    shell("power-shell wakeup", echo=False)
+    shell("power-shell setmode 602", echo=False)
+
+
+def close_camera():
+    """关闭相机App (每档开始/结束都要关闭, 以重置dump会话)"""
+    shell("aa force-stop {}".format(CAMERA_BUNDLE), echo=False)
+
+
+def open_camera():
+    """打开相机App"""
+    # shell("aa start -a {} -b {}".format(CAMERA_ABILITY, CAMERA_BUNDLE), echo=False) 长焦3.5 广角0.55
+    shell("aa start -a com.huawei.hmos.camera.MainAbility -b com.huawei.hmos.camera --ps 'camerashell' 'cameraPosition=back mode=profession zoom=0.55 isCapture=false'")
+
+def clear_phone_raw():
+    """
+    清空手机端raw文件: 只删 *.raw 文件, 保留目录结构。
+    切勿 rm -rf 整个目录 —— raw/ 下还有OTP标定文件, 删掉会导致后续dump失效。
+    """
+    print(">> 清空手机raw文件: {}".format(PHONE_RAW_DIR))
+    shell("find {} -type f -name '{}' -delete".format(
+        PHONE_RAW_DIR, RAW_FIND_PATTERN), echo=False)
+    time.sleep(0.5)
+
+
+def set_dump_params():
+    """预览raw dump打桩; previewCamId=0(后主摄) 自动dump, 无需拍照键"""
+    print(">> 设置预览raw dump打桩 (previewCamId={}, 自动dump)".format(PREVIEW_CAM_ID))
+    param_set("vendor.camera.rawback.dump", 1)                      # 打开dump功能
+    param_set("vendor.camera.rawback.dump.preview", 1)              # 开相机时必须为1, 否则dump会话不建立(中途再置1也无效)
+    param_set("vendor.camera.rawback.dump.video", 1)                # Raw16格式
+    param_set("vendor.camera.rawback.dump.previewCamId", PREVIEW_CAM_ID)
+    param_set("vendor.camera.rawback.dump.packed.flag", 0)          # 0: 解压格式 (1: 压缩)
+    param_set("vendor.camera.rawback.dump.cumbersome_name", 1)      # 文件名带AE信息, 可核对实际曝光
+    param_set("vendor.camera.rawback.dump.interval", 0)             # 每帧都dump
+    param_set("vendor.camera.dump.video.custom.framenum", TARGET_FRAMES)  # 每个相机会话dump帧数上限
+    param_set("vendor.camera.hebc.close", "true")
+    param_set("vendor.camera.dump.staggerRaw.enable", 1)            # 初始化stagger内存
+    param_set("vendor.set.sensorhdrmode", 1)                        # 1: binning
+    param_set("vendor.debug.seamless.mode", 1)                      # 1: binning
+    param_set("vendor.camera.rawback.read", 0)                      # 关闭read
+    param_set("vendor.camera.rawback.read.preview", 0)
+    param_set("vendor.camera.manual_af.flag", 0)                    # 解锁AF
+    time.sleep(1)
+
+
+def set_manual_ae(exp_us, iso=ISO_VALUE):
+    """手动AE全部参数 (仅初始化时使用); expotime单值(us)写入"""
+    param_set("vendor.debug.smartae.enable", 0)
+    param_set("vendor.camera.manual_ae.flag", 1)
+    param_set("vendor.manual_ae.iso.value", int(iso))
+    param_set("vendor.manual_ae.expotime.value", int(exp_us))
+    print(">> 设置手动AE: expotime={}us iso={}".format(int(exp_us), int(iso)))
+
+
+# def set_aperture(fn=APERTURE_FN):
+#     """设置光圈 (FN=14 即 1.4)"""
+#     param_set("vendor.camera.va.debug.enable", "true")
+#     param_set("vendor.camera.va.fn", int(fn))
+#     print(">> 光圈设置为 F{}({})".format(fn / 10.0, fn))
+
+
+def set_frame(fn=FRAME):
+    """
+    设置远焦: vendor.camera.firmware.debug AF_RPOPERTY_TEST#TEST_PD_ACCURACY_FLAG
+    值格式: 1,{fn},{fn},4,3,0,1 (fn=帧长)
+    注意: 值里带#和逗号, 必须整条命令加引号发送(param_set已处理), 否则被设备shell拆散
+    """
+    value = "AF_RPOPERTY_TEST#TEST_PD_ACCURACY_FLAG#1,{},{},4,3,0,1".format(
+        int(fn), int(fn))
+    param_set("vendor.camera.firmware.debug", value)
+    print(">> 设置远焦: firmware.debug {} (fn={})".format(value, fn))
+
+def dump_param_snapshot():
+    """打印关键打桩参数当前值, 便于排查"""
+    print("---- 关键参数当前值 ----")
+    for p in ["vendor.camera.rawback.dump",
+              "vendor.camera.rawback.dump.preview",
+              "vendor.camera.rawback.dump.previewCamId",
+              "vendor.camera.dump.staggerRaw.enable",
+              "vendor.set.sensorhdrmode",
+              "vendor.debug.seamless.mode",
+              "vendor.camera.firmware.debug",
+              "vendor.debug.smartae.enable",
+              "vendor.camera.manual_ae.flag",
+              "vendor.manual_ae.iso.value",
+              "vendor.manual_ae.expotime.value"]:
+        print("  {} = {}".format(p, param_get(p) or "<空>"))
+    print("------------------------")
+
+
+def camera_init(exp0):
+    """
+    静态参数初始化 (整个运行过程只执行一次):
+    唤醒 -> 关相机写参数 -> 清raw -> dump打桩 -> 手动AE -> 光圈 -> 校验
+    (相机在每个曝光档由主循环重启打开)
+    """
+    print("=" * 60)
+    print("相机初始化 (仅本次运行开始执行一次; 每档由主循环重启相机)")
+    print("=" * 60)
+    wake_screen()
+    close_camera()          # 参数在相机关闭状态下写入
+    time.sleep(1)
+    clear_phone_raw()
+    set_dump_params()
+    set_manual_ae(exp0, ISO_VALUE)
+#    set_aperture(APERTURE_FN)
+    set_frame(FRAME)
+    time.sleep(WAIT_AFTER_SET)
+    dump_param_snapshot()
+    if not verify_param("vendor.manual_ae.expotime.value", int(exp0)):
+        print("[WARN] 初始expotime未生效, 重试一次...")
+        set_manual_ae(exp0, ISO_VALUE)
+        time.sleep(WAIT_AFTER_SET)
+        if not verify_param("vendor.manual_ae.expotime.value", int(exp0)):
+            print("[FAIL] 初始expotime仍未生效, 请检查机型参数名/权限! 继续运行但结果可能异常")
+
+
+# ==================== 2. 曝光时间设置与校验 (相机关闭状态下) ====================
+def set_expotime_verified(exp_us, retries=1):
+    """相机关闭时设置曝光并校验param get原文, 相机启动时读取生效"""
+    for attempt in range(retries + 1):
+        param_set("vendor.manual_ae.expotime.value", int(exp_us))
+        print(">> 更新曝光时间: expotime={}us".format(int(exp_us)))
+        time.sleep(WAIT_AFTER_SET)
+        if verify_param("vendor.manual_ae.expotime.value", int(exp_us)):
+            return True
+        if attempt < retries:
+            print("[WARN] 曝光参数未生效, 重试...")
+    return False
+
+
+# ==================== 3. 预览raw抓取与拉取 ====================
+def find_device_raws():
+    """查找手机端dump出来的raw文件"""
+    out = shell("find {} -name '{}'".format(PHONE_RAW_DIR, RAW_FIND_PATTERN))
+    files = []
+    for l in out.splitlines():
+        l = l.strip().strip("\r")
+        if l.endswith(".raw") or l.endswith(".RAW"):
+            files.append(l)
+    return files
+
+
+def wait_frames(need, timeout):
+    """轮询手机端, 等待dump出的raw达到need张 (每档开相机前已清空, 直接计数即可)"""
+    deadline = time.time() + timeout
+    raws = []
+    while time.time() < deadline:
+        raws = find_device_raws()
+        if len(raws) >= need:
+            print(">> 预览raw已攒够: {}/{} 张".format(len(raws), need))
+            return raws
+        time.sleep(POLL_INTERVAL)
+    print("[WARN] 等待{}秒仅dump出{}张 (目标{})".format(int(timeout), len(raws), need))
+    return raws
+
+
+def pull_raws(raw_list, local_dir):
+    """拉取指定raw到本地; 成功后按配置删除手机端文件"""
+    os.makedirs(local_dir, exist_ok=True)
+    ok = 0
+    for raw_path in raw_list:
+        local_name = os.path.join(local_dir, os.path.basename(raw_path))
+        print("recv: {} -> {}".format(raw_path, local_name))
+        # if RAW_NAME in raw_path:
+        #     run(H('file recv "{}" "{}"'.format(raw_path, local_name)), echo=False,
+        #         timeout=300)
+        run(H('file recv "{}" "{}"'.format(raw_path, local_name)), echo=False,
+             timeout=300)
+        if os.path.exists(local_name) and os.path.getsize(local_name) > 0:
+            ok += 1
+            if CLEAR_DEVICE_AFTER_PULL:
+                shell('rm -f "{}"'.format(raw_path), echo=False)
+        else:
+            print("[FAIL] 拉取失败: {}".format(raw_path))
+    return ok
+
+
+def round_diagnostics():
+    """一档raw抓取失败时的诊断输出"""
+    print("[诊断] 关键dump参数当前值:")
+    for p in ["vendor.camera.rawback.dump",
+              "vendor.camera.rawback.dump.preview",
+              "vendor.camera.rawback.dump.previewCamId",
+              "vendor.camera.rawback.dump.interval",
+              "vendor.camera.dump.video.custom.framenum"]:
+        print("  {} = {}".format(p, param_get(p) or "<空>"))
+    found = find_device_raws()
+    print("[诊断] 手机端当前raw文件: {} 个".format(len(found)))
+    for f in found[:5]:
+        print("    {}".format(f))
+    print("[建议] 1)确认开相机前 dump.preview=1 且 framenum>0 "
+          "2)确认previewCamId对应实际使用的摄像头 "
+          "3)确认 raw/ 目录及其OTP文件未被误删(不要 rm -rf 整个目录)")
+
+
+# ==================== 4. DN 计算 (参考 batch-DN-value-read.py) ====================
+def _read_raw_center(path, pattern, bits, blc_offset):
+    """读取单张raw, 返回中心像素 (R, G, B); 宽高从文件名倒数第6/5段解析"""
+    filename = os.path.basename(path)
+    parts = filename.split('_')
+    if len(parts) < 6:
+        raise ValueError("文件名无法解析宽高: {}".format(filename))
+    width = int(parts[-6])
+    height = int(parts[-5])
+
+    img_bayer = np.fromfile(path, dtype=np.int16)
+    if img_bayer.size != width * height:
+        raise ValueError("文件大小与宽高不符: {} ({} != {})".format(
+            filename, img_bayer.size, width * height))
+    img_bayer = img_bayer.reshape(height, width)
+
+    rgb = np.ones((height >> 1, width >> 1, 3), dtype=np.float32)
+    if pattern == 'BGGR':
+        rgb[..., 0] = img_bayer[1::2, 1::2]
+        rgb[..., 1] = (img_bayer[1::2, ::2] + img_bayer[::2, 1::2]) / 2
+        rgb[..., 2] = img_bayer[::2, ::2]
+    elif pattern == 'GRBG':
+        rgb[..., 0] = img_bayer[::2, 1::2]
+        rgb[..., 1] = (img_bayer[::2, ::2] + img_bayer[1::2, 1::2]) / 2
+        rgb[..., 2] = img_bayer[1::2, ::2]
+    elif pattern == 'GBRG':
+        rgb[..., 0] = img_bayer[1::2, ::2]
+        rgb[..., 1] = (img_bayer[::2, ::2] + img_bayer[1::2, 1::2]) / 2
+        rgb[..., 2] = img_bayer[::2, 1::2]
+    else:  # RGGB
+        rgb[..., 0] = img_bayer[::2, ::2]
+        rgb[..., 1] = (img_bayer[::2, 1::2] + img_bayer[1::2, ::2]) / 2
+        rgb[..., 2] = img_bayer[1::2, 1::2]
+
+    if blc_offset:
+        darkval = {10: 64, 12: 256, 14: 1024, 16: 4096}.get(bits, 0)
+        rgb = (rgb - darkval).clip(0, 65535)
+
+    center_row = (rgb.shape[0] - 1) // 2
+    center_col = (rgb.shape[1] - 1) // 2
+    return (float(rgb[center_row, center_col, 0]),
+            float(rgb[center_row, center_col, 1]),
+            float(rgb[center_row, center_col, 2]))
+
+
+def compute_dn_report(raw_dir, pattern=RAW_PATTERN, bits=RAW_BITS,
+                      blc_offset=RAW_BLC_OFFSET):
+    """
+    对 raw_dir 下所有 *.raw 计算中心像素DN, 生成 DN_values_Records.txt,
+    返回 (平均Center G, 有效张数); 无有效文件时返回 (None, 0)
+    """
+    raw_files = sorted(glob.glob(os.path.join(raw_dir, "*.raw")))
+    results = []
+    for path in raw_files:
+        try:
+            r, g, b = _read_raw_center(path, pattern, bits, blc_offset)
+        except Exception as e:
+            print("[WARN] DN计算失败 {}: {}".format(os.path.basename(path), e))
+            continue
+        results.append((os.path.basename(path), r, g, b))
+
+    if not results:
+        return None, 0
+
+    avg_g = sum(item[2] for item in results) / len(results)
+    txt_path = os.path.join(raw_dir, DN_TXT_NAME)
+    with open(txt_path, 'w', encoding='utf-8') as f:
+        for name, r, g, b in results:
+            f.write("File: {}\n".format(name))
+            f.write("Center R: {:.2f}, Center G: {:.2f}, Center B: {:.2f}\n".format(
+                r, g, b))
+            f.write("-" * 50 + "\n")
+        f.write("Average Center G: {:.2f}\n".format(avg_g))
+    print(">> DN报告已生成: {} ({}张, 平均Center G={:.2f})".format(
+        txt_path, len(results), avg_g))
+    return avg_g, len(results)
+
+
+# ==================== 主流程 (每档重启相机) ====================
+def main():
+    os.makedirs(SAVE_DIR, exist_ok=True)
+
+    # ---- 0. 检测hdc设备 ----
+    detect_hdc_key()
+
+    print("=" * 60)
+    print("曝光扫描采集 (每档重启相机): 起始{}us, 步长1={}us, 步长2={}us, 每档{}张".format(
+        EXPOTIME_START, EXPOTIME_STEP1, EXPOTIME_STEP2, TARGET_FRAMES))
+    print("ISO={} 光圈FN={} 预览dump camId={} (无需拍照键)".format(
+        ISO_VALUE, APERTURE_FN, PREVIEW_CAM_ID))
+    print("结束判定: 平均Center G>{:.0f} 切第二轮; >{:.0f} 结束".format(
+        CENTER_G_ROUND1_END, CENTER_G_STOP))
+    print("DN参数: pattern={} bits={} blc_offset={}".format(
+        RAW_PATTERN, RAW_BITS, RAW_BLC_OFFSET))
+    print("=" * 60)
+
+    # ---- 1. 静态参数初始化 (只做一次) ----
+    camera_init(EXPOTIME_START)
+
+    total_raws = 0
+    empty_rounds = 0
+    level = 0
+    round_idx = 1
+    step = EXPOTIME_STEP1
+    exp = EXPOTIME_START
+
+    while True:
+        level += 1
+        print()
+        print("===== 第{}轮 | 第{}档 | 曝光时间 = {}us | 步长 = {}us =====".format(
+            round_idx, level, exp, step))
+
+        # 2. 关相机 -> 清raw -> 设曝光并校验 (相机启动时读取生效)
+        close_camera()
+        time.sleep(WAIT_AFTER_CLOSE)
+        clear_phone_raw()
+        if not set_expotime_verified(exp):
+            print("[FAIL] 曝光参数未生效, 跳过本档!")
+            empty_rounds += 1
+            if empty_rounds >= MAX_EMPTY_ROUNDS:
+                print("[FAIL] 连续{}档异常, 中止! 请检查参数名/权限".format(
+                    MAX_EMPTY_ROUNDS))
+                break
+            exp += step
+            continue
+        empty_rounds = 0
+
+        # 3. 设dump帧数上限 -> 开相机, 启动即按设定曝光dump固定张数
+        param_set("vendor.camera.dump.video.custom.framenum", TARGET_FRAMES)
+        open_camera()
+        time.sleep(WAIT_AFTER_OPEN)
+        wait_frames(TARGET_FRAMES, ROUND_TIMEOUT)
+        close_camera()                    # 关相机停止dump并重置会话
+        time.sleep(WAIT_AFTER_CLOSE)
+        new_raws = find_device_raws()     # 关相机后再取一次, 含最后落盘
+
+        if not new_raws:
+            print("[FAIL] 本档一张raw都没抓到!")
+            round_diagnostics()
+            empty_rounds += 1
+            if empty_rounds >= MAX_EMPTY_ROUNDS:
+                print("[FAIL] 连续{}档抓不到raw, 中止!".format(MAX_EMPTY_ROUNDS))
+                break
+            exp += step
+            continue
+        empty_rounds = 0
+
+        # 4. 拉取本轮新增raw到本地 (并按配置清理手机端)
+        local_dir = os.path.join(SAVE_DIR, "exp_{:04d}".format(exp))
+        ok = pull_raws(new_raws, local_dir)
+        total_raws += ok
+        print("[DONE] exp={}us 完成, 拉取 {}/{} 张 -> {}".format(
+            exp, ok, len(new_raws), local_dir))
+        if CLEAR_DEVICE_AFTER_PULL:
+            clear_phone_raw()   # 传输完毕后清空手机raw文件
+        time.sleep(WAIT_AFTER_PULL)
+
+        # 5. 计算本档DN并生成报告, 依据平均Center G决定切步长/结束
+        avg_g, valid = compute_dn_report(local_dir)
+        if avg_g is None:
+            print("[WARN] 本档无有效raw可计算DN, 继续下一档")
+        else:
+            print(">> 本档平均Center G = {:.2f} ({}/{}张有效)".format(
+                avg_g, valid, len(new_raws)))
+            if avg_g > CENTER_G_STOP or exp > 280000 :
+                print("[STOP] 平均Center G {:.2f} > {:.0f}, 结束运行".format(
+                    avg_g, CENTER_G_STOP))
+                break
+            if round_idx == 1 and avg_g > CENTER_G_ROUND1_END:
+                print("[ROUND] 平均Center G {:.2f} > {:.0f}, 第一轮结束, "
+                      "切换步长2={}us 进入第二轮".format(
+                          avg_g, CENTER_G_ROUND1_END, EXPOTIME_STEP2))
+                round_idx = 2
+                step = EXPOTIME_STEP2
+
+        exp += step
+
+    # 结束时关相机
+    close_camera()
+
+    print()
+    print("=" * 60)
+    print("结束! 共处理{}档, 累计拉取raw {}张".format(level, total_raws))
+    print("raw保存在: {}".format(os.path.abspath(SAVE_DIR)))
+    print("请核对各档raw文件名中的AE曝光信息是否与设置值一致!")
+    print("=" * 60)
+
+
+if __name__ == "__main__":
+    main()
